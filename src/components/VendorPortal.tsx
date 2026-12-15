@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { PAY_METHODS, fmtUzs } from '../data/chimganData';
+import { calculateOrderSplit } from '../lib/payments';
 import {
   generateSafeQrToken,
   sanitizeText,
@@ -626,7 +627,15 @@ export function VendorPortal({
                       Mijoz: {ord.customerName} ({ord.customerPhone || '—'})
                     </small>
                   )}
-                  <div className="price">{fmtUzs(ord.total)}</div>
+                  <div className="price font-mono text-[#62d6f5]">{fmtUzs(ord.total)}</div>
+                  <div className="text-[11px] font-mono text-[#3ddc97]">
+                    Sizning ulushingiz (93%):{' '}
+                    <b>
+                      {fmtUzs(
+                        ord.partnerNetUzs ?? calculateOrderSplit(ord.total).partnerNetUzs
+                      )}
+                    </b>
+                  </div>
                   <div className="p-2.5 rounded-xl bg-slate-900/60 border border-white/15 text-xs">
                     {hasGeo ? (
                       <div className="flex flex-col gap-1">

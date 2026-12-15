@@ -1,9 +1,12 @@
-import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { fmtUzs } from '../data/chimganData';
+import {
+  triggerHapticVerdict,
+  type TurnstileVerdict,
+} from '../lib/turnstile';
 import {
   generateActivationCode,
   sanitizeText,
-  validateQrToken,
   validateSafeImageUrl,
 } from '../lib/validation';
 import { AdminAnalytics } from './AdminAnalytics';
@@ -37,6 +40,7 @@ interface AdminPortalProps {
   vendorPayments: VendorPaymentRecord[];
   onBack: () => void;
   onRefresh: () => void;
+  onVerifyTicket: (qrTokenRaw: string) => Promise<TurnstileVerdict>;
   onUpdateOrderStatus: (qrToken: string, status: OrderStatus) => Promise<void>;
   onAddTicketType: (ticket: Omit<TicketItem, 'id'>) => Promise<void>;
   onUpdateTicketPrice: (id: string, price: number) => Promise<void>;
@@ -76,6 +80,7 @@ export function AdminPortal({
   vendorPayments,
   onBack,
   onRefresh,
+  onVerifyTicket,
   onUpdateOrderStatus,
   onAddTicketType,
   onUpdateTicketPrice,
@@ -99,8 +104,11 @@ export function AdminPortal({
   // QR Scanner state
   const [scanInput, setScanInput] = useState('');
   const [scannedOrder, setScannedOrder] = useState<PassData | null>(null);
+  const [scanVerdict, setScanVerdict] = useState<TurnstileVerdict | null>(null);
+  const [scanningBusy, setScanningBusy] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pollRef = useRef<number | null>(null);
 
   // Add Ticket Tier & Launch Schedule state
   const [tName, setTName] = useState('');
@@ -150,16 +158,46 @@ export function AdminPortal({
     [users]
   );
 
-  const handleLookupQr = (tokenRaw: string) => {
-    const token = tokenRaw.trim().toUpperCase();
-    if (!validateQrToken(token)) {
-      onToast('QR kod formati noto‘g‘ri.');
-      return;
+  const handleStopCamera = () => {
+    if (pollRef.current !== null) {
+      window.clearInterval(pollRef.current);
+      pollRef.current = null;
     }
-    const found = orders.find((o) => o.id.toUpperCase() === token) ?? null;
-    setScannedOrder(found);
-    if (!found) {
-      onToast('Bunday QR chipta bazada topilmadi!');
+    if (videoRef.current?.srcObject) {
+      const stream = videoRef.current.srcObject as MediaStream;
+      stream.getTracks().forEach((tr) => tr.stop());
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pollRef.current !== null) {
+        window.clearInterval(pollRef.current);
+      }
+      if (videoRef.current?.srcObject) {
+        const stream = videoRef.current.srcObject as MediaStream;
+        stream.getTracks().forEach((tr) => tr.stop());
+      }
+    };
+  }, []);
+
+  const handleLookupQr = async (tokenRaw: string) => {
+    if (scanningBusy) return;
+    setScanningBusy(true);
+    try {
+      const verdict = await onVerifyTicket(tokenRaw);
+      triggerHapticVerdict(verdict.verdict);
+      setScanVerdict(verdict);
+      if (verdict.order) {
+        setScannedOrder(verdict.order);
+      } else {
+        const clean = tokenRaw.trim().toUpperCase();
+        setScannedOrder(orders.find((o) => o.id.toUpperCase() === clean) ?? null);
+      }
+    } finally {
+      setScanningBusy(false);
     }
   };
 
@@ -178,7 +216,7 @@ export function AdminPortal({
         await videoRef.current.play();
       }
 
-      // Use native BarcodeDetector if supported
+      // Fast 250ms BarcodeDetector scan for <0.5s cashier verification
       const WinWithBarcode = window as unknown as {
         BarcodeDetector?: new (opts: { formats: string[] }) => {
           detect: (src: HTMLVideoElement) => Promise<{ rawValue: string }[]>;
@@ -186,37 +224,27 @@ export function AdminPortal({
       };
       if (WinWithBarcode.BarcodeDetector && videoRef.current) {
         const detector = new WinWithBarcode.BarcodeDetector({ formats: ['qr_code'] });
-        const poll = window.setInterval(async () => {
+        pollRef.current = window.setInterval(async () => {
           if (!videoRef.current) {
-            window.clearInterval(poll);
+            handleStopCamera();
             return;
           }
           try {
             const codes = await detector.detect(videoRef.current);
             if (codes.length > 0 && codes[0].rawValue) {
-              setScanInput(codes[0].rawValue);
-              handleLookupQr(codes[0].rawValue);
-              stream.getTracks().forEach((tr) => tr.stop());
-              setCameraActive(false);
-              window.clearInterval(poll);
+              const raw = codes[0].rawValue;
+              setScanInput(raw);
+              handleStopCamera();
+              await handleLookupQr(raw);
             }
           } catch {
             // ignore frame error
           }
-        }, 600);
+        }, 250);
       }
     } catch {
       onToast('Kamera ruxsati berilmadi.');
     }
-  };
-
-  const handleStopCamera = () => {
-    if (videoRef.current?.srcObject) {
-      const stream = videoRef.current.srcObject as MediaStream;
-      stream.getTracks().forEach((tr) => tr.stop());
-      videoRef.current.srcObject = null;
-    }
-    setCameraActive(false);
   };
 
   const handleCreateTicketType = async (e: FormEvent) => {
@@ -255,9 +283,25 @@ export function AdminPortal({
     onToast('Yangi chipta turi qo‘shildi!');
   };
 
+  const navItems: {
+    id: AdminTab;
+    ico: string;
+    label: string;
+    shortLabel: string;
+    badge?: number;
+  }[] = [
+    { id: 'analytics', ico: '📊', label: 'Analitika (93% / 7%)', shortLabel: 'Analitika' },
+    { id: 'scanner', ico: '📷', label: 'Kassir QR Skaner', shortLabel: 'QR' },
+    { id: 'tickets', ico: '🎫', label: 'Chiptalar & Slot', shortLabel: 'Chipta', badge: tickets.length },
+    { id: 'payments', ico: '💳', label: 'To‘lov & Karta', shortLabel: 'To‘lov' },
+    { id: 'vendors', ico: '🏪', label: 'Sotuvchilar', shortLabel: 'Sotuvchi', badge: vendors.length },
+    { id: 'users', ico: '👥', label: 'Foydalanuvchilar', shortLabel: 'Userlar', badge: users.length },
+    { id: 'preview', ico: '👁', label: 'User Ko‘rinishi', shortLabel: 'Preview' },
+  ];
+
   return (
-    <div className="wrap py-8 flex flex-col gap-6">
-      <div className="glass p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+    <div className="wrap pt-6 pb-28 lg:pb-10 flex flex-col gap-6">
+      <div className="rounded-[22px] border border-white/15 bg-slate-950/90 p-4 sm:p-6 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -267,10 +311,10 @@ export function AdminPortal({
             ← Orqaga
           </button>
           <div>
-            <span className="text-[11px] font-bold uppercase tracking-widest text-emerald-300">
-              Admin Boshqaruv Markazi
+            <span className="text-[11px] font-mono font-bold uppercase tracking-widest text-[#3ddc97]">
+              Admin Boshqaruv Markazi · #070B14
             </span>
-            <h1 className="text-xl sm:text-3xl font-extrabold text-white mt-0.5">
+            <h1 className="text-xl sm:text-2xl font-extrabold text-white mt-0.5">
               Chimgan Skyway Admin
             </h1>
           </div>
@@ -280,155 +324,181 @@ export function AdminPortal({
         </button>
       </div>
 
-      {/* Admin Sub-Navigation */}
-      <div className="tabs glass">
-        <button
-          type="button"
-          className={tab === 'analytics' ? 'on' : ''}
-          onClick={() => setTab('analytics')}
+      {/* Desktop Left Sidebar + Main Workspace */}
+      <div className="flex flex-col lg:flex-row gap-6 items-start">
+        <aside
+          aria-label="Admin sidebar"
+          className="hidden lg:flex lg:flex-col gap-1.5 w-64 shrink-0 sticky top-20 rounded-[22px] border border-white/15 bg-slate-950/90 p-3"
         >
-          📊 Analitika
-        </button>
-        <button
-          type="button"
-          className={tab === 'scanner' ? 'on' : ''}
-          onClick={() => setTab('scanner')}
-        >
-          📷 QR Skaner
-        </button>
-        <button
-          type="button"
-          className={tab === 'tickets' ? 'on' : ''}
-          onClick={() => setTab('tickets')}
-        >
-          🎫 Chiptalar ({tickets.length})
-        </button>
-        <button
-          type="button"
-          className={tab === 'payments' ? 'on' : ''}
-          onClick={() => setTab('payments')}
-        >
-          💳 To‘lov & Karta
-        </button>
-        <button
-          type="button"
-          className={tab === 'vendors' ? 'on' : ''}
-          onClick={() => setTab('vendors')}
-        >
-          🏪 Sotuvchilar ({vendors.length})
-        </button>
-        <button
-          type="button"
-          className={tab === 'users' ? 'on' : ''}
-          onClick={() => setTab('users')}
-        >
-          👥 Userlar ({users.length})
-        </button>
-        <button
-          type="button"
-          className={tab === 'preview' ? 'on' : ''}
-          onClick={() => setTab('preview')}
-        >
-          👁 User Ko‘rinishi
-        </button>
-      </div>
-
-      {/* 1. ANALYTICS TAB (DataMind-inspired) */}
-      {tab === 'analytics' && (
-        <AdminAnalytics lang={lang} orders={orders} users={users} />
-      )}
-
-      {/* 2. QR SCANNER TAB */}
-      {tab === 'scanner' && (
-        <div className="glass p-6 max-w-2xl flex flex-col gap-4">
-          <h3>Kassa QR Kod Skaneri</h3>
-          <p className="text-xs text-white/75">
-            Mijozning QR chiptasini kamera orqali skaner qiling yoki kodni kiriting — chipta rostdan sotib olinganini tekshirib, o‘tkazing.
-          </p>
-
-          <div className="flex gap-2 flex-wrap">
-            <input
-              type="text"
-              value={scanInput}
-              onChange={(e) => setScanInput(e.target.value)}
-              placeholder="CHS-XXXXXX"
-              className="flex-1 bg-slate-900/60 border border-white/25 rounded-xl px-4 py-2.5 font-mono uppercase"
-            />
-            <button
-              type="button"
-              className="btn btn-pri"
-              onClick={() => handleLookupQr(scanInput)}
-            >
-              Tekshirish
-            </button>
-            {!cameraActive ? (
+          {navItems.map((item) => {
+            const active = tab === item.id;
+            return (
               <button
+                key={item.id}
                 type="button"
-                className="btn btn-ghost"
-                onClick={() => void handleStartCameraScan()}
+                onClick={() => setTab(item.id)}
+                className={`w-full px-3.5 py-2.5 rounded-2xl text-xs font-semibold flex items-center justify-between gap-2 transition-all text-left ${
+                  active
+                    ? 'bg-[#62d6f5] text-slate-950 font-bold shadow'
+                    : 'text-white/80 hover:bg-white/10'
+                }`}
               >
-                📷 Kamera skaner
+                <span className="flex items-center gap-2.5">
+                  <span>{item.ico}</span>
+                  <span>{item.label}</span>
+                </span>
+                {item.badge !== undefined && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${
+                      active
+                        ? 'bg-slate-950/20 text-slate-950'
+                        : 'bg-white/10 text-white/75'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
               </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-ghost text-rose-300"
-                onClick={handleStopCamera}
-              >
-                Kamerani yopish
-              </button>
-            )}
-          </div>
+            );
+          })}
+        </aside>
 
-          {cameraActive && (
-            <video
-              ref={videoRef}
-              className="w-full max-h-64 rounded-2xl border border-white/25 object-cover"
-              playsInline
-              muted
-            />
+        <div className="flex-1 min-w-0 w-full flex flex-col gap-6">
+          {/* 1. ANALYTICS TAB */}
+          {tab === 'analytics' && (
+            <AdminAnalytics lang={lang} orders={orders} users={users} />
           )}
 
-          {scannedOrder && (
-            <div className="p-4 rounded-2xl bg-slate-900/70 border border-[#62d6f5]/50 flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <b className="text-lg tracking-wider">{scannedOrder.id}</b>
-                <span className="px-3 py-1 rounded-full text-xs font-bold uppercase bg-white/15">
-                  {scannedOrder.status}
+          {/* 2. QR SCANNER TAB (0.5s Turnstile + Fullscreen Green/Red Verdict) */}
+          {tab === 'scanner' && (
+            <div className="rounded-[22px] border border-white/20 bg-slate-950/85 p-5 sm:p-6 max-w-2xl flex flex-col gap-4">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h3 className="text-lg font-extrabold text-white">
+                    Kassa va Turniket QR Skaneri (0.5s)
+                  </h3>
+                  <p className="text-xs text-white/70 mt-0.5">
+                    Atomik <code className="font-mono text-[#62d6f5]">verifyAndConsumeTicket</code> — birinchi paid skanerda yashil (TASDIQLANDI), qayta yoki to‘lanmaganda qizil (XATO).
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-full text-[10px] font-mono font-bold bg-[#62d6f5]/15 text-[#62d6f5] border border-[#62d6f5]/35">
+                  СКУД API TAYYOR
                 </span>
               </div>
-              <small>{scannedOrder.dateLabel}</small>
-              <ul className="text-sm space-y-1 my-2">
-                {scannedOrder.items.map((it) => (
-                  <li key={it.key}>
-                    {it.qty}× {it.name[lang]}
-                  </li>
-                ))}
-              </ul>
-              <b className="text-[#62d6f5]">{fmtUzs(scannedOrder.total)}</b>
 
-              <div className="flex gap-2 mt-2 flex-wrap">
-                {scannedOrder.status === 'pending' && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleLookupQr(scanInput);
+                }}
+                className="flex gap-2 flex-wrap"
+              >
+                <input
+                  type="text"
+                  value={scanInput}
+                  onChange={(e) => setScanInput(e.target.value)}
+                  placeholder="CHS-XXXXXX"
+                  className="flex-1 min-w-[180px] min-h-[48px] bg-slate-900/75 border border-white/25 rounded-xl px-4 font-mono text-base uppercase text-white"
+                />
+                <button
+                  type="submit"
+                  disabled={scanningBusy}
+                  className="btn btn-pri min-h-[48px]"
+                >
+                  {scanningBusy ? '...' : 'Tekshirish (O‘tkazish)'}
+                </button>
+                {!cameraActive ? (
                   <button
                     type="button"
-                    className="btn btn-pri text-xs"
-                    onClick={() => void onUpdateOrderStatus(scannedOrder.id, 'paid')}
+                    className="btn btn-ghost min-h-[48px]"
+                    onClick={() => void handleStartCameraScan()}
                   >
-                    💵 To‘lovni tasdiqlash (PAID)
+                    📷 Kamera skaner
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-ghost min-h-[48px] text-rose-300"
+                    onClick={handleStopCamera}
+                  >
+                    Kamerani yopish
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn btn-pri text-xs"
-                  onClick={() => void onUpdateOrderStatus(scannedOrder.id, 'used')}
-                >
-                  ✓ Tasdiqlash va O‘tkazish (USED)
-                </button>
-              </div>
+              </form>
+
+              {cameraActive && (
+                <video
+                  ref={videoRef}
+                  className="w-full max-h-64 rounded-2xl border border-[#62d6f5]/45 object-cover"
+                  playsInline
+                  muted
+                />
+              )}
+
+              {orders.length > 0 && (
+                <div className="pt-2 border-t border-white/10">
+                  <div className="text-[11px] font-mono text-white/60 mb-2">
+                    Oxirgi chiptalar (tezkor tanlash):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {orders.slice(0, 6).map((ord) => (
+                      <button
+                        key={ord.id}
+                        type="button"
+                        onClick={() => {
+                          setScanInput(ord.id);
+                          void handleLookupQr(ord.id);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-colors ${
+                          ord.status === 'paid'
+                            ? 'bg-[#3ddc97]/15 border-[#3ddc97]/40 text-[#3ddc97]'
+                            : ord.status === 'used'
+                              ? 'bg-white/5 border-white/20 text-white/60'
+                              : 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                        }`}
+                      >
+                        {ord.id} ({ord.status})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {scannedOrder && (
+                <div className="p-4 rounded-2xl bg-slate-900/75 border border-white/20 flex flex-col gap-2">
+                  <div className="flex items-center justify-between">
+                    <b className="text-lg font-mono tracking-wider text-white">
+                      {scannedOrder.id}
+                    </b>
+                    <span className="px-3 py-1 rounded-full text-xs font-mono font-bold uppercase bg-white/15">
+                      {scannedOrder.status}
+                    </span>
+                  </div>
+                  <small className="font-mono text-white/75">{scannedOrder.dateLabel}</small>
+                  <ul className="text-sm space-y-1 my-1">
+                    {scannedOrder.items.map((it) => (
+                      <li key={it.key}>
+                        {it.qty}× {it.name[lang]}
+                      </li>
+                    ))}
+                  </ul>
+                  <b className="font-mono text-[#62d6f5]">{fmtUzs(scannedOrder.total)}</b>
+
+                  {scannedOrder.status === 'pending' && (
+                    <div className="flex gap-2 mt-2 flex-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-pri text-xs"
+                        onClick={() => void onUpdateOrderStatus(scannedOrder.id, 'paid')}
+                      >
+                        💵 Kassada naqd to‘lovni tasdiqlash (PAID)
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
-        </div>
-      )}
 
       {/* 2B. PAYMENT & LINKED CARD SETTINGS TAB */}
       {tab === 'payments' && (
@@ -995,6 +1065,104 @@ export function AdminPortal({
               />
             )}
             {previewSection === 'restaurant' && <RestaurantSection lang={lang} />}
+          </div>
+        </div>
+      )}
+        </div>
+      </div>
+
+      {/* Mobile Fixed Bottom Tab-Bar */}
+      <nav
+        aria-label="Admin mobile navigation"
+        className="fixed bottom-0 inset-x-0 z-40 lg:hidden bg-[#070b14]/95 border-t border-white/20 px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center justify-around gap-0.5"
+      >
+        {navItems.map((item) => {
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`flex-1 py-1.5 px-1 rounded-xl flex flex-col items-center gap-0.5 transition-colors ${
+                active ? 'bg-[#62d6f5]/20 text-[#62d6f5]' : 'text-white/70'
+              }`}
+            >
+              <span className="text-base leading-none">{item.ico}</span>
+              <span className="text-[10px] font-semibold truncate max-w-full">
+                {item.shortLabel}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Full-Screen Cashier / Turnstile Verdict Overlay (Green = GRANTED, Red = DENIED) */}
+      {scanVerdict && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          className={`fixed inset-0 z-[80] flex flex-col items-center justify-center p-6 text-center ${
+            scanVerdict.verdict === 'GRANTED'
+              ? 'bg-emerald-700/95'
+              : 'bg-rose-700/95'
+          }`}
+        >
+          <div className="w-full max-w-md rounded-[28px] bg-slate-950/70 border border-white/30 p-7 sm:p-8 shadow-2xl flex flex-col items-center gap-3.5">
+            <div
+              className={`w-20 h-20 rounded-full grid place-items-center text-4xl font-extrabold border-2 ${
+                scanVerdict.verdict === 'GRANTED'
+                  ? 'bg-emerald-500/25 border-emerald-300 text-emerald-200'
+                  : 'bg-rose-500/25 border-rose-300 text-rose-200'
+              }`}
+            >
+              {scanVerdict.verdict === 'GRANTED' ? '✓' : '✕'}
+            </div>
+
+            <div className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+              {scanVerdict.title}
+            </div>
+            <p className="text-sm text-white/90">{scanVerdict.subtitle}</p>
+
+            <div className="w-full rounded-2xl bg-slate-950/60 border border-white/20 p-4 text-xs font-mono space-y-1">
+              <div className="text-base font-extrabold text-[#62d6f5] tracking-widest">
+                {scanVerdict.qrToken}
+              </div>
+              <div className="text-white/70">
+                Vaqt: {scanVerdict.scannedAt} · Kod: {scanVerdict.reason}
+              </div>
+              {scanVerdict.order && (
+                <>
+                  <div className="text-white/85 pt-1">
+                    {scanVerdict.order.dateLabel}
+                  </div>
+                  <div className="text-[#3ddc97] font-bold">
+                    {fmtUzs(scanVerdict.order.total)}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5 w-full pt-2">
+              {scanVerdict.reason === 'NOT_PAID' && scanVerdict.order && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await onUpdateOrderStatus(scanVerdict.order!.id, 'paid');
+                    setScanVerdict(null);
+                  }}
+                  className="btn btn-pri flex-1 text-xs"
+                >
+                  💵 Naqd to‘lovni tasdiqlash (PAID)
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setScanVerdict(null)}
+                className="btn btn-ghost flex-1 text-xs bg-white/15 text-white border-white/40"
+              >
+                Keyingi QR skanerlash →
+              </button>
+            </div>
           </div>
         </div>
       )}

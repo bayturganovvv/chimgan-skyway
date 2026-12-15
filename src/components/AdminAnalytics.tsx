@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { fmtUzs } from '../data/chimganData';
+import { calculateOrderSplit } from '../lib/payments';
 import type { Lang, PassData, UserProfile } from '../types';
 
 interface AdminAnalyticsProps {
@@ -34,8 +35,24 @@ export function AdminAnalytics({ lang, orders, users }: AdminAnalyticsProps) {
 
   const stats = useMemo(() => {
     const valid = orders.filter((o) => o.status !== 'cancelled');
+    const settled = orders.filter((o) => o.status === 'paid' || o.status === 'used');
     const totals = valid.map((o) => o.total);
     const totalRevenue = totals.reduce((a, b) => a + b, 0);
+    const settledGross = settled.reduce((acc, o) => acc + (o.grossAmount ?? o.total), 0);
+
+    let partnerNetRevenue = 0;
+    let platformFeeRevenue = 0;
+    for (const o of valid) {
+      if (typeof o.partnerNetUzs === 'number' && typeof o.platformFeeUzs === 'number') {
+        partnerNetRevenue += o.partnerNetUzs;
+        platformFeeRevenue += o.platformFeeUzs;
+      } else {
+        const s = calculateOrderSplit(o.total);
+        partnerNetRevenue += s.partnerNetUzs;
+        platformFeeRevenue += s.platformFeeUzs;
+      }
+    }
+
     const minOrder = totals.length ? Math.min(...totals) : 0;
     const maxOrder = totals.length ? Math.max(...totals) : 0;
     const avgOrder = totals.length ? Math.round(totalRevenue / totals.length) : 0;
@@ -100,6 +117,9 @@ export function AdminAnalytics({ lang, orders, users }: AdminAnalyticsProps) {
       totalOrders: orders.length,
       validCount: valid.length,
       totalRevenue,
+      settledGross,
+      partnerNetRevenue,
+      platformFeeRevenue,
       minOrder,
       maxOrder,
       avgOrder,
@@ -128,17 +148,28 @@ export function AdminAnalytics({ lang, orders, users }: AdminAnalyticsProps) {
   };
 
   const handleExportCsv = () => {
-    const header = 'QR_TOKEN,SANA,TOLOV_USULI,HOLAT,JAMI_UZS,MIJOZ';
-    const rows = orders.map((o) =>
-      [
+    const header =
+      'QR_TOKEN,SANA,TOLOV_USULI,HOLAT,JAMI_100_UZS,HAMKOR_93_UZS,PLATFORMA_7_UZS,MIJOZ';
+    const rows = orders.map((o) => {
+      const sp =
+        typeof o.partnerNetUzs === 'number' && typeof o.platformFeeUzs === 'number'
+          ? {
+              grossAmount: o.grossAmount ?? o.total,
+              partnerNetUzs: o.partnerNetUzs,
+              platformFeeUzs: o.platformFeeUzs,
+            }
+          : calculateOrderSplit(o.total);
+      return [
         o.id,
         o.visitDate,
         `"${o.paymentMethod}"`,
         o.status,
-        o.total,
+        sp.grossAmount,
+        sp.partnerNetUzs,
+        sp.platformFeeUzs,
         `"${o.customerName || 'Mehmon'}"`,
-      ].join(',')
-    );
+      ].join(',');
+    });
     downloadFile(
       [header, ...rows].join('\n'),
       `chimgan-analytics-${new Date().toISOString().slice(0, 10)}.csv`,
@@ -232,6 +263,60 @@ ${orders
           >
             📄 Hisobot (HTML)
           </button>
+        </div>
+      </div>
+
+      {/* 100% / 93% / 7% Split KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div className="rounded-[22px] p-5 bg-slate-950/75 border border-white/20 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-white/75">
+              Umumiy aylanma
+            </span>
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-[#62d6f5]/15 text-[#62d6f5] border border-[#62d6f5]/35">
+              100%
+            </span>
+          </div>
+          <div className="text-xl sm:text-2xl font-extrabold font-mono text-[#62d6f5] mt-1">
+            {fmtUzs(stats.totalRevenue)}
+          </div>
+          <div className="text-[11px] text-white/60 font-mono">
+            Tasdiqlangan (Paid/Used): {fmtUzs(stats.settledGross)}
+          </div>
+        </div>
+
+        <div className="rounded-[22px] p-5 bg-slate-950/75 border border-[#3ddc97]/35 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-white/75">
+              Kanatka &amp; Hamkorlar
+            </span>
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-[#3ddc97]/20 text-[#3ddc97] border border-[#3ddc97]/40">
+              93%
+            </span>
+          </div>
+          <div className="text-xl sm:text-2xl font-extrabold font-mono text-[#3ddc97] mt-1">
+            {fmtUzs(stats.partnerNetRevenue)}
+          </div>
+          <div className="text-[11px] text-white/60">
+            Hamkor hisoblariga o‘tadigan ulush
+          </div>
+        </div>
+
+        <div className="rounded-[22px] p-5 bg-slate-950/75 border border-[#62d6f5]/45 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-white/75">
+              Platforma sof ulushi
+            </span>
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-[#62d6f5] text-slate-950">
+              7%
+            </span>
+          </div>
+          <div className="text-xl sm:text-2xl font-extrabold font-mono text-[#62d6f5] mt-1">
+            {fmtUzs(stats.platformFeeRevenue)}
+          </div>
+          <div className="text-[11px] text-white/60">
+            Server triggeri orqali hisoblangan
+          </div>
         </div>
       </div>
 

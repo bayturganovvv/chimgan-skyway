@@ -32,6 +32,7 @@ import {
   generateGatewayTxRef,
   getGatewayCheckoutInfo,
 } from './lib/payments';
+import { verifyAndConsumeTicket, type TurnstileVerdict } from './lib/turnstile';
 import type {
   CartItem,
   Lang,
@@ -988,6 +989,30 @@ export function App() {
   };
 
   // Admin actions
+  const handleVerifyAndConsumeTicket = async (
+    qrTokenRaw: string
+  ): Promise<TurnstileVerdict> => {
+    const verdict = await verifyAndConsumeTicket({
+      qrTokenRaw,
+      orders,
+      supabase,
+      isSupabaseConfigured,
+    });
+    if (verdict.verdict === 'GRANTED') {
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id.toUpperCase() === verdict.qrToken
+            ? { ...o, status: 'used' }
+            : o
+        )
+      );
+      showToast(`✓ TASDIQLANDI: ${verdict.qrToken}`);
+    } else {
+      showToast(`✕ ${verdict.title}`);
+    }
+    return verdict;
+  };
+
   const handleUpdateOrderStatus = async (qrToken: string, status: OrderStatus) => {
     setOrders((prev) =>
       prev.map((o) => (o.id === qrToken ? { ...o, status } : o))
@@ -1473,6 +1498,7 @@ export function App() {
             vendorPayments={vendorPayments}
             onBack={goBack}
             onRefresh={() => void syncFromSupabase(user)}
+            onVerifyTicket={handleVerifyAndConsumeTicket}
             onUpdateOrderStatus={handleUpdateOrderStatus}
             onAddTicketType={handleAddTicketType}
             onUpdateTicketPrice={handleUpdateTicketPrice}
